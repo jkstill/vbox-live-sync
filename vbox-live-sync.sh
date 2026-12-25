@@ -1,37 +1,59 @@
 #!/usr/bin/env bash
 #
-# vbox_live_sync.sh - Copy a running VirtualBox VM to another host using a
-#                     chain of snapshots + rsync, then merge the snapshots back.
+# vbox_live_sync.sh - Back up a VirtualBox VM to another host with snapshots
+#                     and rsync: a level 0 copy followed by incrementals.
 #
-# How it works
-#   Pass 1: take snapshot 1  -> base disk frozen   -> rsync (long, full copy)
-#   Pass 2: take snapshot 2  -> diff 1 frozen      -> rsync (short, delta only)
-#   ...
-#   Pass N: take snapshot N  -> diff N-1 frozen    -> rsync (shortest)
-#   Delete all snapshots taken by this run (newest first): live merge on source.
+# MODE=chain (default) - level 0 + incrementals, two alternating target dirs
+#   Level 0    : merge any old chain on the source, then take snapshot(s) and
+#                rsync into the OTHER target slot (<vmdir>.A / <vmdir>.B), so
+#                the previous good copy stays intact until the new one is done.
+#                NUM_SNAPSHOTS passes keep the loss window short; all are kept.
+#   Incremental: take ONE new snapshot and rsync into the active slot. Frozen
+#                images (base, older diffs) are unchanged and skipped by rsync's
+#                size+mtime check, so only the new diff, its .sav and the .vbox
+#                are read and sent.
+#   A level 0 runs when ANY of these is true (whichever comes first):
+#     - the chain on the source has MAX_CHAIN snapshots
+#     - differencing images total >= MAX_DIFF_PCT % of the base disk size
+#     - no chain yet, or the target slot does not match the source chain
+#     - --level0 / -0 given
+#   Snapshots are never merged on the source except at a level 0, because the
+#   target's chain is only valid while the source's frozen images are unchanged.
 #
-#   After pass N the target holds a crash-consistent disk chain as of snapshot N.
-#   The current-state diff (written after snapshot N) is copied mid-write and is
-#   NOT consistent; it is discarded on the target by restoring snapshot N.
+# MODE=full - the original behaviour: snapshot passes, rsync, merge everything
+#   back after every run. Target dir is <vmdir> (no .A/.B).
 #
-# Restore on target (the name to use is written to the marker file):
-#   VBoxManage registervm /path/to/VM/<vm>.vbox
-#   VBoxManage snapshot <vm> restore <snapshot-name>
-#   (Optional: VBoxManage discardstate <vm>  -> cold boot instead of resuming RAM)
+# Target side
+#   Each slot holds a marker (.livesync_complete) with the snapshot to restore.
+#   state=complete : slot is good up to last_snapshot
+#   state=updating : an incremental was interrupted; last_snapshot is still
+#                    restorable, but prefer the other slot if a restore fails
+#   No marker      : slot is incomplete (level 0 in progress or failed)
+#   Before syncing, the VM is unregistered on the target if registered there
+#   (files are kept), and the run refuses to continue if it is RUNNING there.
+#   The ssh user on the target must own the VMs there for this to work.
 #
-# Usage: vbox_live_sync.sh [-n|--dry-run] [vm_name]
-#        Any global below can be overridden from the environment, e.g.
-#        NUM_SNAPSHOTS=3 DEST_HOST=backup01 vbox_live_sync.sh oradb01
+# Restore on target
+#   cat /path/<vmdir>.A/.livesync_complete        # pick slot + snapshot
+#   VBoxManage registervm /path/<vmdir>.A/<vm>.vbox
+#   VBoxManage snapshot <vm> restore <last_snapshot>  # or any older one in chain
+#   (Optional: VBoxManage discardstate <vm>  -> cold boot instead of resume)
+#   Before the next sync: power off and 'VBoxManage unregistervm <vm>' (no
+#   --delete), or let this script unregister it.
 #
-#   -n, --dry-run   Run all prechecks and an 'rsync -n' of the VM directory.
-#                   Changes nothing on source or target: no snapshots, no
-#                   mkdir, no marker changes, no deletes. Also DRY_RUN=1.
-#                   Note: rsync can only report WHICH files would change
-#                   (and which would be deleted), not how many bytes the
-#                   delta algorithm would actually send for the .vdi.
+# Usage: vbox_live_sync.sh [-n|--dry-run] [-0|--level0] [vm_name]
+#        Globals below can be overridden from the environment, e.g.
+#        MAX_CHAIN=10 DEST_HOST=backup01 vbox_live_sync.sh winvm
+#
+#   -n, --dry-run   Prechecks, the level 0 / incremental decision, target checks
+#                   and an 'rsync -n' to the slot that would be used. Changes
+#                   nothing: no snapshots, merges, markers, unregister or mkdir.
+#                   rsync reports WHICH files would change, not delta bytes.
+#   -0, --level0    Force a level 0 this run (chain mode).
 #
 # Exit codes: 0 ok, 1 error, 2 config/precheck error, 3 cleanup failed
-#             (snapshots left behind - manual action needed), 130 interrupted
+#             (snapshots left behind or VM state wrong - manual action needed),
+#             130 interrupted
 
 set -uo pipefail   # deliberately NOT -e: every step is checked explicitly
 
@@ -39,10 +61,12 @@ set -uo pipefail   # deliberately NOT -e: every step is checked explicitly
 # Arguments
 #------------------------------------------------------------------------------
 DRY_RUN="${DRY_RUN:-0}"
+FORCE_LEVEL0="${FORCE_LEVEL0:-0}"
 ARG_VM=""
 while (( $# )); do
     case $1 in
         -n|--dry-run) DRY_RUN=1 ;;
+        -0|--level0)  FORCE_LEVEL0=1 ;;
         -h|--help)    sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         -*)           echo "Unknown option: $1" >&2; exit 2 ;;
         *)            [[ -z $ARG_VM ]] || { echo "Only one VM name allowed" >&2; exit 2; }
@@ -55,36 +79,42 @@ done
 # Globals
 #------------------------------------------------------------------------------
 VM="${ARG_VM:-${VM:-myvm}}"                  # VM name or UUID
+MODE="${MODE:-chain}"                        # chain | full
 DEST_HOST="${DEST_HOST:-backuphost}"         # [user@]host
 DEST_BASE="${DEST_BASE:-/vbox/backup}"       # parent dir on target (no spaces).
-                                             # The VM's own directory name is
-                                             # appended, so --delete can never
-                                             # touch other VMs under DEST_BASE.
+                                             # The VM's own dir name is appended
+                                             # (+ .A/.B in chain mode), so
+                                             # --delete never touches other VMs.
 if [[ -n ${DEST_PATH:-} ]]; then
     echo "DEST_PATH is no longer used; set DEST_BASE (the VM dir name is appended)" >&2
     exit 2
 fi
+MAX_CHAIN="${MAX_CHAIN:-7}"                  # chain: level 0 at this many snapshots
+MAX_DIFF_PCT="${MAX_DIFF_PCT:-30}"           # chain: level 0 when diffs reach this
+                                             # % of base disk size (0 = off)
+NUM_SNAPSHOTS="${NUM_SNAPSHOTS:-2}"          # snapshot/rsync passes for a level 0
+                                             # (chain) or every run (full)
+MIN_DELTA_BYTES="${MIN_DELTA_BYTES:-0}"      # stop passes early once one sends
+                                             # less than this (0 = never)
 SNAP_LIVE="${SNAP_LIVE:-0}"                  # 1 = 'take --live' (VM keeps running
-                                             # while RAM is saved; can take very
-                                             # long on DB guests). 0 = VM pauses
-                                             # for the RAM save, then resumes.
-SNAP_TIMEOUT="${SNAP_TIMEOUT:-1800}"         # cancel a snapshot taking longer
-                                             # than this many seconds (0 = never)
+                                             # while RAM is saved; can be very
+                                             # slow). 0 = brief pause instead.
+SNAP_TIMEOUT="${SNAP_TIMEOUT:-1800}"         # cancel a snapshot TAKE after this
+                                             # many seconds (0 = never). Merges
+                                             # are never cancelled.
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-60}"       # progress log interval for snapshots
-NUM_SNAPSHOTS="${NUM_SNAPSHOTS:-2}"          # max snapshot/rsync passes (>=1)
-MIN_DELTA_BYTES="${MIN_DELTA_BYTES:-0}"      # stop early once a pass sends less
-                                             # than this many bytes (0 = never)
+TARGET_VBOX="${TARGET_VBOX:-1}"              # 1 = check/unregister VM on target
 LOGDIR="${LOGDIR:-/var/log/vbox_live_sync}"
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
-SNAP_PREFIX="${SNAP_PREFIX:-livesync}"       # only snapshots with this prefix
-                                             # are ever deleted by this script
-AUTO_CLEAN_STALE="${AUTO_CLEAN_STALE:-0}"    # 1 = delete leftover snapshots from
-                                             # a previous killed run; 0 = abort
-RSYNC_DELETE="${RSYNC_DELETE:-1}"            # mirror deletions (needed when a
-                                             # merge renames the disk file)
+SNAP_PREFIX="${SNAP_PREFIX:-livesync}"       # only snapshots with this prefix are
+                                             # ever deleted (letters/digits/_ only)
+AUTO_CLEAN_STALE="${AUTO_CLEAN_STALE:-0}"    # 1 = delete leftover full-mode
+                                             # snapshots from a killed run
+RSYNC_DELETE="${RSYNC_DELETE:-1}"            # mirror deletions (merges rename and
+                                             # remove diff files)
 RSYNC_BWLIMIT="${RSYNC_BWLIMIT:-}"           # e.g. 50M; empty = unlimited
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
-MARKER=".livesync_complete"                  # written on target only on success
+MARKER=".livesync_complete"
 
 #------------------------------------------------------------------------------
 # Runtime state
@@ -92,14 +122,27 @@ MARKER=".livesync_complete"                  # written on target only on success
 RUN_ID="$(date +%Y%m%d%H%M%S)"
 LOGFILE="$LOGDIR/${VM}_${RUN_ID}$( (( DRY_RUN )) && echo _dryrun).log"
 SRC_DIR=""
-DEST_PATH=""
+SLOT_BASE=""            # $DEST_BASE/<vmdir>
+DEST_PATH=""            # dir this run writes to
+DEST_SLOT=""            # A or B (chain mode)
+VM_UUID=""
 START_STATE=""
 CHILD_PID=""
 CHILD_DESC=""
+CHILD_OUT=""
+MERGING=0               # 1 while the in-flight operation is a snapshot merge
 LAST_LITERAL=0
 FINAL_SNAP=""
+RUN_KIND=""             # level0 | incremental | full | offline
+TARGET_STATE=""         # what this run did to the target copy so far:
+                        # "" (untouched) | incomplete | updating | complete
+RUN_SNAPS=()            # snapshots this run attempted to take, in order
 SUCCESS=0
 TMPFILES=()
+declare -A MK=()        # marker fields: MK[A.cycle], MK[B.last_snapshot], ...
+
+RE_CHAIN="^${SNAP_PREFIX}-c[0-9]{14}-[0-9]+\$"
+RE_FULL="^${SNAP_PREFIX}-[0-9]{14}-[0-9]+\$"
 
 #------------------------------------------------------------------------------
 # Logging
@@ -134,11 +177,11 @@ run() {
 }
 
 # Run a long VBoxManage operation in its own process group, so a Ctrl-C on the
-# terminal reaches only this script, which then cancels the operation in a
-# controlled way. Logs a heartbeat with VBoxManage's progress and enforces
-# SNAP_TIMEOUT.   Usage: run_long <label> <cmd...>
+# terminal reaches only this script, which then cancels it in a controlled way.
+# Logs a heartbeat with VBoxManage's progress and enforces a timeout.
+#   Usage: run_long <label> <timeout_secs|0> <cmd...>
 run_long() {
-    local label=$1; shift
+    local label=$1 timeout=$2; shift 2
     local out rc t0=$SECONDS next=$(( SECONDS + HEARTBEAT_SECS ))
     out=$(mktemp) || die "mktemp failed"
     TMPFILES+=("$out")
@@ -149,6 +192,7 @@ run_long() {
     CHILD_PID=$!
     set +m
     CHILD_DESC="$label"
+    CHILD_OUT="$out"
 
     while kill -0 "$CHILD_PID" 2>/dev/null; do
         sleep 1 & wait $!        # 'wait' lets INT/TERM traps fire immediately
@@ -156,16 +200,15 @@ run_long() {
             log INFO "$label: running $(( SECONDS - t0 ))s, progress: $(tr -d '\r\n' <"$out" | tail -c 40)"
             next=$(( SECONDS + HEARTBEAT_SECS ))
         fi
-        if (( SNAP_TIMEOUT > 0 && SECONDS - t0 >= SNAP_TIMEOUT )); then
-            log ERROR "$label: exceeded SNAP_TIMEOUT=${SNAP_TIMEOUT}s"
+        if (( timeout > 0 && SECONDS - t0 >= timeout )); then
+            log ERROR "$label: exceeded timeout of ${timeout}s"
             stop_child
             break
         fi
     done
     wait "$CHILD_PID" 2>/dev/null; rc=$?
     CHILD_PID=""
-
-    tr '\r' '\n' <"$out" | sed 's/\.\.\./ /g' | ts_pipe
+    dump_child_out
     if (( rc == 0 )); then
         log INFO "$label: completed in $(( SECONDS - t0 ))s"
     else
@@ -174,10 +217,31 @@ run_long() {
     return "$rc"
 }
 
+# Write a run_long command's captured output to the log (once)
+dump_child_out() {
+    [[ -n $CHILD_OUT ]] || return 0
+    tr '\r' '\n' <"$CHILD_OUT" | sed 's/\.\.\./ /g' | ts_pipe
+    CHILD_OUT=""
+}
+
 # Cancel an in-flight run_long operation and wait for it to really finish.
-# VBoxManage cancels its pending operation (snapshot take/delete) on SIGINT.
+# VBoxManage cancels its pending operation on SIGINT. A merge is not cancelled,
+# only waited for, however long it takes.
 stop_child() {
     [[ -n $CHILD_PID ]] && kill -0 "$CHILD_PID" 2>/dev/null || return 0
+    if (( MERGING )); then
+        local rc t0=$SECONDS
+        log WARN "Waiting for the merge in progress to finish: $CHILD_DESC (pid $CHILD_PID)"
+        while kill -0 "$CHILD_PID" 2>/dev/null; do
+            sleep 1
+            (( (SECONDS - t0) % 60 == 0 )) && log INFO "Still merging ($(( SECONDS - t0 ))s)"
+        done
+        wait "$CHILD_PID" 2>/dev/null; rc=$?
+        dump_child_out
+        (( rc == 0 )) || { log ERROR "$CHILD_DESC: exit $rc"; return 1; }
+        log INFO "Merge finished"
+        return 0
+    fi
     log WARN "Cancelling in-flight operation: $CHILD_DESC (pid $CHILD_PID)"
     kill -INT "$CHILD_PID" 2>/dev/null
     local waited=0
@@ -191,6 +255,7 @@ stop_child() {
         return 1
     fi
     log INFO "In-flight operation stopped"
+    dump_child_out
 }
 
 die() {
@@ -209,49 +274,131 @@ list_snapshots() {
         | sed -n 's/^SnapshotName[-0-9]*="\(.*\)"$/\1/p'
 }
 
-# Snapshots matching a prefix, newest (highest trailing pass number) first
-snaps_with_prefix() {
-    list_snapshots | grep -F -- "$1" \
-        | awk -F- '{print $NF "\t" $0}' | sort -k1,1nr | cut -f2-
+# Snapshots matching an ERE, OLDEST first (by run/cycle id, then pass number)
+snaps_matching() {
+    list_snapshots | grep -E -- "$1" \
+        | awk -F- '{print $(NF-1) "\t" $NF "\t" $0}' \
+        | sort -k1,1 -k2,2n | cut -f3-
 }
 
-delete_snapshots() {   # $1 = prefix; returns number of failed deletes
-    local prefix=$1 snap failed=0
-    while IFS= read -r snap; do
-        [[ -n $snap ]] || continue
-        log INFO "Deleting snapshot '$snap' (merging into parent)"
-        if ! run VBoxManage snapshot "$VM" delete "$snap"; then
+# Delete the named snapshots, in the order given. Returns failure count.
+# Merges are never timed out: cancelling one half-way is worse than waiting.
+# Must run in the main shell (not a pipeline), so cleanup() sees CHILD_PID.
+delete_snapshot_list() {
+    local snap failed=0
+    MERGING=1
+    for snap in "$@"; do
+        log INFO "Deleting snapshot '$snap' (merging)"
+        if ! run_long "delete $snap" 0 VBoxManage snapshot "$VM" delete "$snap"; then
             log ERROR "FAILED to delete snapshot '$snap' - manual cleanup required"
             failed=$((failed + 1))
         fi
-    done < <(snaps_with_prefix "$prefix")
+    done
+    MERGING=0
     return "$failed"
+}
+
+take_snapshot() {   # $1 = name, $2 = description
+    local args=(snapshot "$VM" take "$1" --description "$2")
+    (( SNAP_LIVE )) && [[ $START_STATE == running ]] && args+=(--live)
+    RUN_SNAPS+=("$1")        # record BEFORE taking, so cleanup finds it if interrupted
+    run_long "snapshot $1" "$SNAP_TIMEOUT" VBoxManage "${args[@]}" || return 1
+    FINAL_SNAP=$1
+}
+
+# Sum of file sizes (bytes) of disk images in a directory (not recursive)
+disk_bytes() {
+    find "$1" -maxdepth 1 -type f \( -iname '*.vdi' -o -iname '*.vmdk' \
+        -o -iname '*.vhd' -o -iname '*.vhdx' \) -printf '%s\n' 2>/dev/null \
+        | awk '{s += $1} END {print s + 0}'
 }
 
 #------------------------------------------------------------------------------
 # Remote helpers
 #------------------------------------------------------------------------------
-remote() {   # run a command string on the target
+remote() {   # run a command string on the target, logging output
     run ssh "${SSH_OPTS[@]}" "$DEST_HOST" "$1"
 }
 
+remote_out() {   # run a command string on the target, return stdout
+    ssh "${SSH_OPTS[@]}" "$DEST_HOST" "$1" 2>/dev/null
+}
+
+# Load both slot markers into MK[slot.key]
+load_markers() {
+    local s line
+    for s in A B; do
+        while IFS= read -r line; do
+            [[ $line == *=* ]] && MK["$s.${line%%=*}"]=${line#*=}
+        done < <(remote_out "cat '$SLOT_BASE.$s/$MARKER' 2>/dev/null")
+        if [[ -n ${MK[$s.state]:-} ]]; then
+            log INFO "Slot $s marker: cycle=${MK[$s.cycle]:-?} last=${MK[$s.last_snapshot]:-?}" \
+                     "len=${MK[$s.chain_len]:-?} state=${MK[$s.state]} updated=${MK[$s.updated]:-?}"
+        else
+            log INFO "Slot $s: no marker (empty or incomplete)"
+        fi
+    done
+}
+
+# Write a marker atomically: $1 slot dir, $2 state, $3 cycle, $4 last snap, $5 len
+write_marker() {
+    (( DRY_RUN )) && return 0
+    remote "printf 'mode=%s\nvm=%s\nuuid=%s\ncycle=%s\nlast_snapshot=%s\nchain_len=%s\nstate=%s\nupdated=%s\nupdated_epoch=%s\n' \
+            '$MODE' '$VM' '$VM_UUID' '$3' '$4' '$5' '$2' \"\$(date '+%F %T')\" \"\$(date +%s)\" \
+            > '$1/$MARKER.tmp' && mv -f '$1/$MARKER.tmp' '$1/$MARKER'"
+}
+
+# Make sure the VM is not registered (and certainly not running) on the target
+target_unregister() {
+    (( TARGET_VBOX )) || return 0
+    local cmd rc
+    cmd="command -v VBoxManage >/dev/null || exit 3
+         VBoxManage list runningvms 2>/dev/null | grep -qiF '{$VM_UUID}' && exit 4
+         if VBoxManage list vms 2>/dev/null | grep -qiF '{$VM_UUID}'; then
+             if [ '$DRY_RUN' = 1 ]; then echo 'registered on target (real run would unregister)'; exit 0; fi
+             VBoxManage unregistervm '$VM_UUID' && echo 'unregistered on target (files kept)'
+         else
+             echo 'not registered on target'
+         fi"
+    remote "$cmd"; rc=$?
+    case $rc in
+        0) ;;
+        3) log WARN "VBoxManage not found on target; registration not checked" ;;
+        4) die "VM $VM_UUID is RUNNING on the target - refusing to overwrite its files" ;;
+        *) die "Could not check/unregister VM on target (rc=$rc)" ;;
+    esac
+}
+
+# Dry run: can DEST_PATH be written, or created under its nearest existing parent?
+target_dry_check() {
+    remote "d='$DEST_PATH'
+            [ -d \"\$d\" ] && echo 'target dir exists' || echo 'target dir does not exist (real run creates it)'
+            while [ ! -d \"\$d\" ]; do d=\$(dirname \"\$d\"); done
+            [ -w \"\$d\" ] || { echo \"\$d is NOT writable\"; exit 1; }
+            df -h \"\$d\"" \
+        || die "Target check failed for $DEST_PATH"
+}
+
+# rsync the VM dir to DEST_PATH. The .vbox files go in a second step without
+# --inplace (temp file + rename), so the target never has a half-written .vbox.
 do_rsync() {   # $1 = pass label
     local tmp rc
     tmp=$(mktemp) || die "mktemp failed"
     TMPFILES+=("$tmp")
 
-    local args=(-a --inplace --no-whole-file --stats
-                --exclude=Logs/ --exclude="$MARKER"
-                -e "ssh ${SSH_OPTS[*]}")
-    (( RSYNC_DELETE ))   && args+=(--delete)
-    [[ -n $RSYNC_BWLIMIT ]] && args+=(--bwlimit="$RSYNC_BWLIMIT")
-    (( DRY_RUN ))        && args+=(--dry-run --itemize-changes)
+    local common=(-a --stats -e "ssh ${SSH_OPTS[*]}")
+    [[ -n $RSYNC_BWLIMIT ]] && common+=(--bwlimit="$RSYNC_BWLIMIT")
+    (( DRY_RUN ))           && common+=(--dry-run --itemize-changes)
+
+    local data=("${common[@]}" --inplace --no-whole-file
+                --exclude=Logs/ --exclude="$MARKER*" --exclude='*.vbox'
+                --exclude='*.vbox-prev' --exclude='*.vbox-tmp')
+    (( RSYNC_DELETE )) && data+=(--delete)
 
     log INFO "rsync ($1): $SRC_DIR/ -> $DEST_HOST:$DEST_PATH/"
     local t0=$SECONDS
-    rsync "${args[@]}" "$SRC_DIR/" "$DEST_HOST:$DEST_PATH/" 2>&1 | tee "$tmp" | ts_pipe
+    rsync "${data[@]}" "$SRC_DIR/" "$DEST_HOST:$DEST_PATH/" 2>&1 | tee "$tmp" | ts_pipe
     rc=${PIPESTATUS[0]}
-
     case $rc in
         0)  ;;
         24) log WARN "rsync ($1): some source files vanished during transfer (rc 24)" ;;
@@ -263,15 +410,38 @@ do_rsync() {   # $1 = pass label
         tsize=$(awk -F: '/^Total transferred file size:/ {gsub(/[^0-9]/, "", $2); print $2}' "$tmp")
         ndel=$(grep -c '^\*deleting' "$tmp")
         log INFO "DRY RUN: files that would be updated total ${tsize:-0} bytes (upper bound;"
-        log INFO "DRY RUN:   delta transfer will send less); $ndel item(s) would be deleted on target."
-        log INFO "DRY RUN:   Itemized changes are in the log above ([OUT] lines)."
-        return 0
+        log INFO "DRY RUN:   delta transfer sends less); $ndel item(s) would be deleted on target."
+        log INFO "DRY RUN:   Itemized changes are in the log ([OUT] lines)."
+    else
+        LAST_LITERAL=$(awk -F: '/^Literal data:/ {gsub(/[^0-9]/, "", $2); print $2}' "$tmp")
+        LAST_LITERAL=${LAST_LITERAL:-0}
     fi
 
-    LAST_LITERAL=$(awk -F: '/^Literal data:/ {gsub(/[^0-9]/, "", $2); print $2}' "$tmp")
-    LAST_LITERAL=${LAST_LITERAL:-0}
-    log INFO "rsync ($1) done in $((SECONDS - t0))s, literal data sent: $LAST_LITERAL bytes"
+    # Step 2: machine config, atomically
+    rsync "${common[@]}" --include='*.vbox' --exclude='*' \
+        "$SRC_DIR/" "$DEST_HOST:$DEST_PATH/" 2>&1 | grep -vE '^(Number|Total|Literal|Matched|File list|sent|total|$)' | ts_pipe
+    rc=${PIPESTATUS[0]}
+    (( rc == 0 )) || { log ERROR "rsync ($1) of .vbox failed, rc=$rc"; return "$rc"; }
+
+    (( DRY_RUN )) || log INFO "rsync ($1) done in $((SECONDS - t0))s, literal data sent: $LAST_LITERAL bytes"
     return 0
+}
+
+# Snapshot passes + rsync after each. $1 = name stem, $2 = first index
+snapshot_passes() {
+    local stem=$1 first=$2 i k
+    for (( i = 1; i <= NUM_SNAPSHOTS; i++ )); do
+        k=$(( first + i - 1 ))
+        log INFO "--- Pass $i/$NUM_SNAPSHOTS: snapshot '${stem}-$k' ---"
+        take_snapshot "${stem}-$k" "vbox_live_sync run $RUN_ID $RUN_KIND pass $i" \
+            || die "Snapshot '${stem}-$k' failed"
+        do_rsync "pass $i" || die "Transfer failed on pass $i"
+        if (( i > 1 && MIN_DELTA_BYTES > 0 && LAST_LITERAL < MIN_DELTA_BYTES )); then
+            log INFO "Delta $LAST_LITERAL < $MIN_DELTA_BYTES bytes; stopping after pass $i"
+            break
+        fi
+    done
+    PASSES_DONE=$(( i > NUM_SNAPSHOTS ? NUM_SNAPSHOTS : i ))
 }
 
 #------------------------------------------------------------------------------
@@ -288,11 +458,21 @@ cleanup() {
         SUCCESS=0
     fi
 
-    log INFO "Cleanup: removing snapshots created by this run (${SNAP_PREFIX}-${RUN_ID}-*)"
-    if ! delete_snapshots "${SNAP_PREFIX}-${RUN_ID}-"; then
-        log ERROR "Cleanup incomplete. Check: VBoxManage snapshot $VM list"
-        (( rc == 0 )) && rc=3
-        SUCCESS=0
+    # Back out this run's snapshots: always in full mode (that IS the merge),
+    # only on failure in chain mode. The retained chain is never touched here.
+    if (( ${#RUN_SNAPS[@]} )) && { [[ $MODE == full ]] || (( ! SUCCESS )); }; then
+        local present to_delete=() j
+        present=$(list_snapshots)
+        for (( j = ${#RUN_SNAPS[@]} - 1; j >= 0; j-- )); do
+            grep -qxF -- "${RUN_SNAPS[j]}" <<<"$present" && to_delete+=("${RUN_SNAPS[j]}")
+        done
+        if (( ${#to_delete[@]} )); then
+            log INFO "Cleanup: removing snapshot(s) created by this run: ${to_delete[*]}"
+            if ! delete_snapshot_list "${to_delete[@]}"; then
+                log ERROR "Cleanup incomplete. Check: VBoxManage snapshot $VM list"
+                rc=3; SUCCESS=0
+            fi
+        fi
     fi
 
     # A cancelled non-live snapshot can leave the VM paused; put it back
@@ -312,13 +492,20 @@ cleanup() {
     rm -f "${TMPFILES[@]}" 2>/dev/null
 
     if (( SUCCESS && DRY_RUN )); then
-        log INFO "DRY RUN complete - prechecks passed; nothing was changed on source or target."
+        log INFO "DRY RUN complete - nothing was changed on source or target."
     elif (( SUCCESS )); then
-        log INFO "SUCCESS. Target consistent as of snapshot '${FINAL_SNAP:-<none: VM was not running>}'."
+        log INFO "SUCCESS ($RUN_KIND). $DEST_HOST:$DEST_PATH restorable to snapshot '${FINAL_SNAP:-<current state: VM was not running>}'."
     elif (( DRY_RUN )); then
         log ERROR "DRY RUN FAILED (rc=$rc) - a real run would fail too. Nothing was changed."
     else
-        log ERROR "FAILED (rc=$rc). Target copy at $DEST_HOST:$DEST_PATH is INCOMPLETE - no '$MARKER' written."
+        log ERROR "FAILED (rc=$rc, ${RUN_KIND:-before transfer})."
+        case $TARGET_STATE in
+            "")         log ERROR "Nothing on the target was changed by this run." ;;
+            incomplete) log ERROR "Target copy at $DEST_PATH is INCOMPLETE (no '$MARKER')."
+                        [[ $RUN_KIND == level0 ]] && log ERROR "The other slot, if it has a marker, is still there." ;;
+            updating)   log ERROR "Slot $DEST_SLOT marked state=updating; its last_snapshot is still restorable." ;;
+            complete)   log ERROR "Target copy at $DEST_PATH is complete; the problem is on the source." ;;
+        esac
     fi
     log INFO "Log: $LOGFILE"
     exit "$rc"
@@ -339,33 +526,43 @@ mkdir -p "$LOGDIR" || { echo "Cannot create LOGDIR $LOGDIR" >&2; exit 2; }
 exec 9>"$LOGDIR/.${VM}.lock"
 flock -n 9 || die 2 "Another run for VM '$VM' is in progress"
 
+# Exists from the first merge of a level 0 until that level 0 completes
+NEED_LEVEL0="$LOGDIR/.${VM}.need_level0"
+
 trap cleanup EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
-log INFO "=== vbox_live_sync start: VM=$VM run=$RUN_ID passes=$NUM_SNAPSHOTS live=$SNAP_LIVE dest=$DEST_HOST:$DEST_BASE/<vmdir> ==="
-(( DRY_RUN )) && log INFO "*** DRY RUN: no snapshots, no changes to source or target ***"
+log INFO "=== vbox_live_sync start: VM=$VM run=$RUN_ID mode=$MODE live=$SNAP_LIVE dest=$DEST_HOST:$DEST_BASE ==="
+(( DRY_RUN )) && log INFO "*** DRY RUN: no snapshots, merges or changes to source or target ***"
 
 # --- Prechecks ----------------------------------------------------------------
-for cmd in VBoxManage rsync ssh flock awk sed; do
+for cmd in VBoxManage rsync ssh flock awk sed find; do
     command -v "$cmd" >/dev/null || die 2 "Required command not found: $cmd"
 done
-[[ $NUM_SNAPSHOTS =~ ^[1-9][0-9]*$ ]] || die 2 "NUM_SNAPSHOTS must be >= 1 (got '$NUM_SNAPSHOTS')"
-[[ $MIN_DELTA_BYTES =~ ^[0-9]+$ ]]    || die 2 "MIN_DELTA_BYTES must be a number"
+[[ $MODE == chain || $MODE == full ]]  || die 2 "MODE must be 'chain' or 'full' (got '$MODE')"
+[[ $SNAP_PREFIX =~ ^[A-Za-z0-9_]+$ ]]  || die 2 "SNAP_PREFIX may only contain letters, digits and _"
+[[ $NUM_SNAPSHOTS =~ ^[1-9][0-9]*$ ]]  || die 2 "NUM_SNAPSHOTS must be >= 1"
+[[ $MIN_DELTA_BYTES =~ ^[0-9]+$ ]]     || die 2 "MIN_DELTA_BYTES must be a number"
+[[ $MAX_DIFF_PCT =~ ^[0-9]+$ ]]        || die 2 "MAX_DIFF_PCT must be a number"
+[[ $MAX_CHAIN =~ ^[1-9][0-9]*$ ]]      || die 2 "MAX_CHAIN must be >= 1"
+if [[ $MODE == chain ]] && (( MAX_CHAIN <= NUM_SNAPSHOTS )); then
+    die 2 "MAX_CHAIN ($MAX_CHAIN) must be greater than NUM_SNAPSHOTS ($NUM_SNAPSHOTS), or every run is a level 0"
+fi
 
 VMINFO=$(VBoxManage showvminfo "$VM" --machinereadable 2>&1) \
     || die 2 "VM '$VM' not found: $VMINFO"
-
 VMSTATE=$(sed -n 's/^VMState="\(.*\)"$/\1/p' <<<"$VMINFO")
+VM_UUID=$(sed -n 's/^UUID="\(.*\)"$/\1/p' <<<"$VMINFO")
 CFGFILE=$(sed -n 's/^CfgFile="\(.*\)"$/\1/p' <<<"$VMINFO")
 SRC_DIR=$(dirname "$CFGFILE")
-[[ -d $SRC_DIR ]] || die 2 "VM directory not found: $SRC_DIR"
+[[ -d $SRC_DIR ]]  || die 2 "VM directory not found: $SRC_DIR"
+[[ -n $VM_UUID ]]  || die 2 "Could not read VM UUID"
 START_STATE=$VMSTATE
 DEST_BASE=${DEST_BASE%/}
 [[ -n $DEST_BASE ]] || die 2 "DEST_BASE must not be empty or /"
-DEST_PATH="$DEST_BASE/$(basename "$SRC_DIR")"
-log INFO "VM state: $VMSTATE, source dir: $SRC_DIR"
-log INFO "Target dir: $DEST_HOST:$DEST_PATH"
+SLOT_BASE="$DEST_BASE/$(basename "$SRC_DIR")"
+log INFO "VM state: $VMSTATE, uuid: $VM_UUID, source dir: $SRC_DIR"
 
 # Every attached disk image must live under the VM dir or it won't be copied
 while IFS= read -r disk; do
@@ -374,82 +571,189 @@ while IFS= read -r disk; do
 done < <(grep -E '^"[^"]+-[0-9]+-[0-9]+"="/' <<<"$VMINFO" \
          | sed 's/^"[^"]*"="\(.*\)"$/\1/' | grep -Ei '\.(vdi|vmdk|vhd|vhdx)$')
 
-# Leftover snapshots from a killed run (kill -9, host crash, ...)
-STALE=$(snaps_with_prefix "${SNAP_PREFIX}-")
+case $VMSTATE in
+    running|paused|poweroff|aborted|saved) ;;
+    *) die 2 "VM in state '$VMSTATE'; refusing to proceed" ;;
+esac
+
+# Leftover full-mode snapshots from a killed run (kill -9, host crash, ...)
+STALE=$(snaps_matching "$RE_FULL")
 if [[ -n $STALE ]]; then
     log WARN "Leftover snapshots from a previous run: $(tr '\n' ' ' <<<"$STALE")"
     if (( DRY_RUN )); then
         log WARN "DRY RUN: a real run would $( (( AUTO_CLEAN_STALE )) && echo 'delete these first' || echo 'abort here')"
     elif (( AUTO_CLEAN_STALE )); then
-        delete_snapshots "${SNAP_PREFIX}-" || die "Could not remove leftover snapshots"
+        mapfile -t STALE_LIST < <(tac <<<"$STALE")
+        delete_snapshot_list "${STALE_LIST[@]}" || die "Could not remove leftover snapshots"
     else
         die 2 "Refusing to continue. Delete them or set AUTO_CLEAN_STALE=1"
     fi
 fi
 
-# Target reachable, dir exists, invalidate previous completion marker
-if (( DRY_RUN )); then
-    remote "if [ -d '$DEST_PATH' ]; then echo 'target dir exists'; \
-            [ -w '$DEST_PATH' ] || { echo 'target dir NOT writable'; exit 1; }; \
-            [ -f '$DEST_PATH/$MARKER' ] && cat '$DEST_PATH/$MARKER'; \
-            else echo 'target dir does not exist (real run will create it)'; fi; df -h \"\$(dirname '$DEST_PATH')\"" \
-        || die "Target check failed for $DEST_HOST:$DEST_PATH"
-else
+# Target reachable at all
+remote "true" || die "Cannot reach target $DEST_HOST over ssh"
+
+#==============================================================================
+# MODE=full: snapshot passes, rsync, merge everything back (in cleanup)
+#==============================================================================
+if [[ $MODE == full ]]; then
+    DEST_PATH=$SLOT_BASE
+    [[ -n $(snaps_matching "$RE_CHAIN") ]] && \
+        log WARN "Chain-mode snapshots exist on this VM; full mode leaves them alone"
+    log INFO "Target dir: $DEST_HOST:$DEST_PATH"
+    target_unregister
+    if (( DRY_RUN )); then
+        RUN_KIND=dryrun
+        target_dry_check
+        if remote_out "[ -d '$DEST_PATH' ]"; then
+            do_rsync "dry-run" || die "rsync dry run failed"
+        else
+            log INFO "DRY RUN: target dir missing, rsync -n skipped (whole VM dir would be copied)"
+        fi
+        SUCCESS=1; exit 0
+    fi
+    TARGET_STATE=incomplete
     remote "mkdir -p '$DEST_PATH' && rm -f '$DEST_PATH/$MARKER'" \
         || die "Cannot prepare target $DEST_HOST:$DEST_PATH"
-fi
-
-# --- Transfer -----------------------------------------------------------------
-if (( DRY_RUN )); then
-    case $VMSTATE in
-        running|paused) log INFO "DRY RUN: real run would take up to $NUM_SNAPSHOTS snapshot(s)" \
-                                 "(${SNAP_PREFIX}-${RUN_ID}-1..$NUM_SNAPSHOTS), rsync after each, then merge" ;;
-        poweroff|aborted|saved) log INFO "DRY RUN: VM is $VMSTATE; real run would do one rsync, no snapshots" ;;
-        *) die 2 "VM in state '$VMSTATE'; a real run would refuse to proceed" ;;
-    esac
-    do_rsync "dry-run" || die "rsync dry run failed"
-    SUCCESS=1
-    exit 0
-fi
-
-case $VMSTATE in
-    running|paused)
-        for (( i = 1; i <= NUM_SNAPSHOTS; i++ )); do
-            SNAP="${SNAP_PREFIX}-${RUN_ID}-${i}"
-            log INFO "--- Pass $i/$NUM_SNAPSHOTS: taking snapshot '$SNAP' ---"
-            take_args=(snapshot "$VM" take "$SNAP" --description "vbox_live_sync run $RUN_ID pass $i")
-            (( SNAP_LIVE )) && take_args+=(--live)
-            run_long "snapshot $SNAP" VBoxManage "${take_args[@]}" \
-                || die "Snapshot '$SNAP' failed"
-            FINAL_SNAP=$SNAP
-
-            do_rsync "pass $i" || die "Transfer failed on pass $i"
-
-            if (( i > 1 && MIN_DELTA_BYTES > 0 && LAST_LITERAL < MIN_DELTA_BYTES )); then
-                log INFO "Delta $LAST_LITERAL < $MIN_DELTA_BYTES bytes; stopping after pass $i"
-                break
-            fi
-        done
-        ;;
-    poweroff|aborted|saved)
+    if [[ $VMSTATE == running || $VMSTATE == paused ]]; then
+        RUN_KIND=full
+        snapshot_passes "${SNAP_PREFIX}-${RUN_ID}" 1
+    else
+        RUN_KIND=offline
         log INFO "VM is not running ($VMSTATE): single rsync, no snapshots needed"
         do_rsync "offline" || die "Transfer failed"
-        ;;
-    *)
-        die 2 "VM in state '$VMSTATE'; refusing to proceed"
-        ;;
-esac
+    fi
+    write_marker "$DEST_PATH" complete "$RUN_ID" "${FINAL_SNAP:-none}" 0 \
+        || die "Transfer done but could not write completion marker"
+    TARGET_STATE=complete
+    SUCCESS=1
+    find "$LOGDIR" -maxdepth 1 -name "${VM}_*.log" -mtime +"$LOG_RETENTION_DAYS" -delete 2>/dev/null
+    exit 0   # cleanup() merges this run's snapshots
+fi
 
-# --- Mark target complete -----------------------------------------------------
-remote "printf 'run=%s\nvm=%s\nstate=%s\nrestore_snapshot=%s\ncompleted=%s\n' \
-        '$RUN_ID' '$VM' '$VMSTATE' '${FINAL_SNAP:-none}' \"\$(date '+%F %T')\" \
-        > '$DEST_PATH/$MARKER'" \
-    || die "Transfer done but could not write completion marker"
+#==============================================================================
+# MODE=chain: decide level 0 or incremental
+#==============================================================================
+mapfile -t CHAIN < <(snaps_matching "$RE_CHAIN")
+CHAIN_LEN=${#CHAIN[@]}
+CUR_LAST=""; CUR_CYCLE=""; NCYCLES=0
+if (( CHAIN_LEN )); then
+    CUR_LAST=${CHAIN[CHAIN_LEN-1]}
+    CUR_CYCLE=$(awk -F- '{sub(/^c/, "", $(NF-1)); print $(NF-1)}' <<<"$CUR_LAST")
+    NCYCLES=$(printf '%s\n' "${CHAIN[@]}" | awk -F- '{print $(NF-1)}' | sort -u | wc -l)
+fi
+if (( CHAIN_LEN )); then
+    log INFO "Source chain: $CHAIN_LEN snapshot(s), cycle $CUR_CYCLE, newest $CUR_LAST"
+else
+    log INFO "Source chain: none"
+fi
 
+load_markers
+
+# Which slot (if any) holds a copy of the current source chain?
+ACTIVE=""
+for s in A B; do
+    if [[ ${MK[$s.mode]:-} == chain && -n $CUR_CYCLE && ${MK[$s.cycle]:-} == "$CUR_CYCLE" ]] \
+       && printf '%s\n' "${CHAIN[@]}" | grep -qxF -- "${MK[$s.last_snapshot]:-#}"; then
+        ACTIVE=$s
+    fi
+done
+
+BASE_BYTES=$(disk_bytes "$SRC_DIR")
+DIFF_BYTES=$(disk_bytes "$SRC_DIR/Snapshots")
+DIFF_PCT=$(( BASE_BYTES > 0 ? DIFF_BYTES * 100 / BASE_BYTES : 0 ))
+log INFO "Disk images: base $BASE_BYTES bytes, differencing $DIFF_BYTES bytes (${DIFF_PCT}% of base)"
+
+REASON=""
+if   (( FORCE_LEVEL0 ));                 then REASON="forced (--level0)"
+elif [[ -e $NEED_LEVEL0 ]];              then REASON="previous level 0 did not finish"
+elif (( CHAIN_LEN == 0 ));               then REASON="no chain on source"
+elif (( NCYCLES > 1 ));                  then REASON="source has snapshots from $NCYCLES cycles"
+elif [[ -z $ACTIVE ]];                   then REASON="no target slot matches source chain (cycle $CUR_CYCLE, newest $CUR_LAST)"
+elif (( CHAIN_LEN >= MAX_CHAIN ));       then REASON="chain length $CHAIN_LEN reached MAX_CHAIN=$MAX_CHAIN"
+elif (( MAX_DIFF_PCT > 0 && DIFF_PCT >= MAX_DIFF_PCT )); then
+                                              REASON="diffs at ${DIFF_PCT}% >= MAX_DIFF_PCT=${MAX_DIFF_PCT}%"
+fi
+
+if [[ -n $REASON ]]; then
+    RUN_KIND=level0
+    # Overwrite the least useful slot: no marker, then updating, then complete;
+    # if equal, the older one
+    declare -A RANK=([A]=0 [B]=0)
+    for s in A B; do
+        case ${MK[$s.state]:-} in
+            complete) RANK[$s]=2 ;;
+            ?*)       RANK[$s]=1 ;;
+        esac
+    done
+    if   (( RANK[A] != RANK[B] )); then DEST_SLOT=$( (( RANK[A] < RANK[B] )) && echo A || echo B)
+    elif (( ${MK[A.updated_epoch]:-0} <= ${MK[B.updated_epoch]:-0} )); then DEST_SLOT=A
+    else DEST_SLOT=B
+    fi
+    KEEP_SLOT=$([[ $DEST_SLOT == A ]] && echo B || echo A)
+    log INFO "Decision: LEVEL 0 into slot $DEST_SLOT - $REASON"
+    [[ -n ${MK[$KEEP_SLOT.state]:-} ]] && log INFO "Slot $KEEP_SLOT (state=${MK[$KEEP_SLOT.state]}) is left untouched"
+else
+    RUN_KIND=incremental
+    DEST_SLOT=$ACTIVE
+    log INFO "Decision: INCREMENTAL into slot $DEST_SLOT (chain $CHAIN_LEN/$MAX_CHAIN, diffs ${DIFF_PCT}%)"
+fi
+DEST_PATH="$SLOT_BASE.$DEST_SLOT"
+log INFO "Target dir: $DEST_HOST:$DEST_PATH"
+
+target_unregister
+
+# --- Dry run ------------------------------------------------------------------
+if (( DRY_RUN )); then
+    if [[ $RUN_KIND == level0 ]]; then
+        log INFO "DRY RUN: real run would remove the marker in slot $DEST_SLOT, merge $CHAIN_LEN" \
+                 "chain snapshot(s) on the source, then take $NUM_SNAPSHOTS snapshot(s) ${SNAP_PREFIX}-c${RUN_ID}-1..$NUM_SNAPSHOTS"
+    else
+        log INFO "DRY RUN: real run would take snapshot ${SNAP_PREFIX}-c${CUR_CYCLE}-$(( ${CUR_LAST##*-} + 1 )) and sync slot $DEST_SLOT"
+    fi
+    target_dry_check
+    if remote_out "[ -d '$DEST_PATH' ]"; then
+        do_rsync "dry-run" || die "rsync dry run failed"
+    else
+        log INFO "DRY RUN: slot dir missing, rsync -n skipped (whole VM dir would be copied)"
+    fi
+    SUCCESS=1; exit 0
+fi
+
+# --- Level 0 ------------------------------------------------------------------
+if [[ $RUN_KIND == level0 ]]; then
+    TARGET_STATE=incomplete
+    remote "mkdir -p '$DEST_PATH' && rm -f '$DEST_PATH/$MARKER'" \
+        || die "Cannot prepare target slot $DEST_PATH"
+
+    if (( CHAIN_LEN )); then
+        log INFO "Merging $CHAIN_LEN chain snapshot(s) on source (newest first)"
+        # Until this level 0 completes, frozen images may differ from the slots
+        : >"$NEED_LEVEL0" || die "Cannot write $NEED_LEVEL0"
+        mapfile -t CHAIN_REV < <(printf '%s\n' "${CHAIN[@]}" | tac)
+        delete_snapshot_list "${CHAIN_REV[@]}" \
+            || die 3 "Merge of the old chain failed; fix the snapshots on the source before the next run"
+    fi
+
+    snapshot_passes "${SNAP_PREFIX}-c${RUN_ID}" 1
+    write_marker "$DEST_PATH" complete "$RUN_ID" "$FINAL_SNAP" "$PASSES_DONE" \
+        || die "Transfer done but could not write completion marker"
+    rm -f "$NEED_LEVEL0"
+
+# --- Incremental --------------------------------------------------------------
+else
+    TARGET_STATE=updating
+    write_marker "$DEST_PATH" updating "$CUR_CYCLE" "${MK[$DEST_SLOT.last_snapshot]}" "${MK[$DEST_SLOT.chain_len]}" \
+        || die "Could not update marker in slot $DEST_SLOT"
+    NEW="${SNAP_PREFIX}-c${CUR_CYCLE}-$(( ${CUR_LAST##*-} + 1 ))"
+    take_snapshot "$NEW" "vbox_live_sync run $RUN_ID incremental" || die "Snapshot '$NEW' failed"
+    do_rsync "incremental" || die "Transfer failed"
+    write_marker "$DEST_PATH" complete "$CUR_CYCLE" "$NEW" "$(( CHAIN_LEN + 1 ))" \
+        || die "Transfer done but could not write completion marker"
+fi
+
+TARGET_STATE=complete
 SUCCESS=1
-log INFO "Transfer complete; merging snapshots on source"
-
-# Log retention
+log INFO "Restore on target: VBoxManage registervm $DEST_PATH/$(basename "$CFGFILE") && VBoxManage snapshot $VM restore $FINAL_SNAP"
 find "$LOGDIR" -maxdepth 1 -name "${VM}_*.log" -mtime +"$LOG_RETENTION_DAYS" -delete 2>/dev/null
-
-exit 0   # cleanup() deletes this run's snapshots (the merge) and reports
+exit 0
