@@ -130,6 +130,38 @@ was printed:
 2026-12-26 02:00:12 [INFO ] === AUXILIARY SCRIPT (pre-script) END: return code 0 ===
 ```
 
+### Oracle example
+
+`examples/` has a pair of scripts that put the Oracle databases on a server in
+and out of backup mode over SSH. Set `ORA_SSH` to the database server:
+
+```bash
+export ORA_SSH=oracle@oradb01
+./vbox-live-sync.sh --pre-script examples/oracle-begin-backup.sh \
+                    --post-script examples/oracle-end-backup.sh oradb01
+```
+
+Both call `oracle-backup-mode.sh`, so keep the three files together. Try them by
+hand before using them in a backup.
+
+- The SSH user must log on without a prompt and be able to run
+  `sqlplus / as sysdba`.
+- Databases are found by their running `pmon` process, so extra `/etc/oratab`
+  entries are ignored. A running database must be listed there under its SID,
+  since that is where its `ORACLE_HOME` comes from.
+- Databases not open `READ WRITE`, or not in `ARCHIVELOG` mode, are skipped.
+- One database failing does not stop the others, but the script returns 1.
+- The end script takes a database out of backup mode no matter what put it there.
+
+The restored databases were in backup mode when the snapshot was taken. If one
+will not open and asks for media recovery, run this first:
+
+```sql
+startup mount
+alter database end backup;
+alter database open;
+```
+
 ## Configuration
 
 Set these in the environment, or edit the defaults in the script.
