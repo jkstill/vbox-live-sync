@@ -190,7 +190,7 @@ Set these in the environment, or edit the defaults in the script.
 | `AUTO_CLEAN_STALE` | `0` | `1`: delete full-mode snapshots left by a killed run. `0`: refuse to start |
 | `RSYNC_DELETE` | `1` | Mirror deletions to the target |
 | `RSYNC_BWLIMIT` | *(empty)* | `rsync` bandwidth limit, such as `50M` |
-| `LOGDIR` | `/var/log/vbox_live_sync` | Log and lock file directory |
+| `LOGDIR` | `/var/log/vbox-live-sync` | Log and lock file directory |
 | `LOG_RETENTION_DAYS` | `30` | Delete this VM's logs older than this |
 | `DRY_RUN` | `0` | `1` is the same as `--dry-run` |
 | `FORCE_LEVEL0` | `0` | `1` is the same as `--level0` |

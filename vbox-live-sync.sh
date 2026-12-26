@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# vbox_live_sync.sh - Back up a VirtualBox VM to another host with snapshots
+# vbox-live-sync.sh - Back up a VirtualBox VM to another host with snapshots
 #                     and rsync: a level 0 copy followed by incrementals.
 #
 # MODE=chain (default) - level 0 + incrementals, two alternating target dirs
@@ -48,10 +48,10 @@
 #   runs, also after a failure or Ctrl-C. Output is logged with an [AUX] tag.
 #   A failing script is only a warning, unless --aux-strict is given.
 #
-# Usage: vbox_live_sync.sh [-n|--dry-run] [-0|--level0] [--pre-script FILE]
+# Usage: vbox-live-sync.sh [-n|--dry-run] [-0|--level0] [--pre-script FILE]
 #                          [--post-script FILE] [--aux-strict] [vm_name]
 #        Globals below can be overridden from the environment, e.g.
-#        MAX_CHAIN=10 DEST_HOST=backup01 vbox_live_sync.sh winvm
+#        MAX_CHAIN=10 DEST_HOST=backup01 vbox-live-sync.sh winvm
 #
 #   -n, --dry-run   Prechecks, the level 0 / incremental decision, target checks
 #                   and an 'rsync -n' to the slot that would be used. Changes
@@ -123,7 +123,7 @@ SNAP_TIMEOUT="${SNAP_TIMEOUT:-1800}"         # cancel a snapshot TAKE after this
                                              # are never cancelled.
 HEARTBEAT_SECS="${HEARTBEAT_SECS:-60}"       # progress log interval for snapshots
 TARGET_VBOX="${TARGET_VBOX:-1}"              # 1 = check/unregister VM on target
-LOGDIR="${LOGDIR:-/var/log/vbox_live_sync}"
+LOGDIR="${LOGDIR:-/var/log/vbox-live-sync}"
 LOG_RETENTION_DAYS="${LOG_RETENTION_DAYS:-30}"
 SNAP_PREFIX="${SNAP_PREFIX:-livesync}"       # only snapshots with this prefix are
                                              # ever deleted (letters/digits/_ only)
@@ -491,7 +491,7 @@ snapshot_passes() {
     for (( i = 1; i <= NUM_SNAPSHOTS; i++ )); do
         k=$(( first + i - 1 ))
         log INFO "--- Pass $i/$NUM_SNAPSHOTS: snapshot '${stem}-$k' ---"
-        take_snapshot "${stem}-$k" "vbox_live_sync run $RUN_ID $RUN_KIND pass $i" \
+        take_snapshot "${stem}-$k" "vbox-live-sync run $RUN_ID $RUN_KIND pass $i" \
             || die "Snapshot '${stem}-$k' failed"
         do_rsync "pass $i" || die "Transfer failed on pass $i"
         if (( i > 1 && MIN_DELTA_BYTES > 0 && LAST_LITERAL < MIN_DELTA_BYTES )); then
@@ -616,7 +616,7 @@ trap cleanup EXIT
 trap 'on_signal INT' INT
 trap 'on_signal TERM' TERM
 
-log INFO "=== vbox_live_sync start: VM=$VM run=$RUN_ID mode=$MODE live=$SNAP_LIVE dest=$DEST_HOST:$DEST_BASE ==="
+log INFO "=== vbox-live-sync start: VM=$VM run=$RUN_ID mode=$MODE live=$SNAP_LIVE dest=$DEST_HOST:$DEST_BASE ==="
 (( DRY_RUN )) && log INFO "*** DRY RUN: no snapshots, merges or changes to source or target ***"
 
 # --- Prechecks ----------------------------------------------------------------
@@ -846,7 +846,7 @@ else
     write_marker "$DEST_PATH" updating "$CUR_CYCLE" "${MK[$DEST_SLOT.last_snapshot]}" "${MK[$DEST_SLOT.chain_len]}" \
         || die "Could not update marker in slot $DEST_SLOT"
     NEW="${SNAP_PREFIX}-c${CUR_CYCLE}-$(( ${CUR_LAST##*-} + 1 ))"
-    take_snapshot "$NEW" "vbox_live_sync run $RUN_ID incremental" || die "Snapshot '$NEW' failed"
+    take_snapshot "$NEW" "vbox-live-sync run $RUN_ID incremental" || die "Snapshot '$NEW' failed"
     do_rsync "incremental" || die "Transfer failed"
     write_marker "$DEST_PATH" complete "$CUR_CYCLE" "$NEW" "$(( CHAIN_LEN + 1 ))" \
         || die "Transfer done but could not write completion marker"
