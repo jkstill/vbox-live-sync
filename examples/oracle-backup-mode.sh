@@ -14,6 +14,7 @@
 # begin  Skips databases that are not open READ WRITE or not in ARCHIVELOG mode,
 #        since those cannot be put in backup mode.
 # end    Does nothing for databases that are not in backup mode.
+# Both switch the logfile afterwards, for each open database they changed.
 #
 # Exit codes: 0 ok, 1 at least one database failed, 2 usage, 255 ssh failed
 
@@ -68,6 +69,11 @@ process_db() {      # $1 = begin|end; uses ORACLE_SID
 
     out=$(sql "alter database $1 backup;") || { echo "$ORACLE_SID: FAILED - $1 backup"; echo "$out"; return 1; }
     echo "$ORACLE_SID: $1 backup ok"
+
+    # Not possible if the database is only mounted (can happen for end)
+    [[ $open_mode == "READ WRITE" ]] || return 0
+    out=$(sql "alter system switch logfile;") || { echo "$ORACLE_SID: FAILED - switch logfile (after $1 backup, which worked)"; echo "$out"; return 1; }
+    echo "$ORACLE_SID: switch logfile ok"
 }
 
 main() {

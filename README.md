@@ -150,14 +150,16 @@ hand before using them in a backup.
   entries are ignored. A running database must be listed there under its SID,
   since that is where its `ORACLE_HOME` comes from.
 - Databases not open `READ WRITE`, or not in `ARCHIVELOG` mode, are skipped.
+- After each successful begin or end on an open database, the script runs
+  `alter system switch logfile`. A failed switch counts as a failure.
 - One database failing does not stop the others, but the script returns 1.
 - The end script takes a database out of backup mode no matter what put it there.
 
-The restored databases were in backup mode when the snapshot was taken. If one
-will not open and asks for media recovery, run this first:
+The restored databases were in backup mode when the snapshot was taken, so
+expect `startup` on the copy to stop with `ORA-10873`. This is normal. The
+database is left mounted; take it out of backup mode and open it:
 
 ```sql
-startup mount
 alter database end backup;
 alter database open;
 ```
