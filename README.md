@@ -281,6 +281,28 @@ The script backs up the VM as it was left, whether it is off, saved or paused, a
 logs a warning. It does not start the VM. A copy of a saved VM resumes from the
 moment it was saved, which can be long before the backup was made.
 
+## If other VMs become unresponsive during a backup
+
+`rsync` can fill the source host's network link. VMs bridged to the same
+interface then appear to hang, although they are still running. To check, find the
+interface used to reach the target and the ones the VMs are bridged to:
+
+```bash
+ip route get <target_ip>
+VBoxManage list -l runningvms | grep -E '^Name:|Bridged'
+```
+
+If they are the same, watch that interface during the copy with `sar -n DEV 5`.
+About 110000 `txkB/s` is a full 1 Gb/s link. There are two ways to fix it:
+
+- Set `RSYNC_BWLIMIT`. `50M` uses a little under half of a 1 Gb/s link.
+- Send the backup through a separate network interface. Give it and the target
+  addresses in their own subnet, and set `DEST_HOST` to the target's new address.
+  Connect once with `ssh` by hand to accept the host key.
+
+The VM being backed up also pauses while its RAM is saved, unless `SNAP_LIVE=1`.
+That is expected.
+
 ## Exit codes
 
 | Code | Meaning |
