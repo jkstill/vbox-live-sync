@@ -44,7 +44,8 @@ finishes. If the VM is not running, it does one `rsync` with no snapshots.
 
 ## Requirements
 
-- Source: Bash 4.2+, `VBoxManage`, `rsync`, `ssh`, `flock`, `awk`, `sed`, `find`
+- Source: Bash 4.2+, `VBoxManage`, `rsync`, `ssh`, `flock`, `awk`, `sed`, `find`,
+  `timeout`
 - Target: `rsync` and an SSH server; VirtualBox is needed only to restore
 - Key-based SSH to the target that works without a prompt
 - Run as the user that owns the VM, since VirtualBox registers VMs per user. If
@@ -61,13 +62,17 @@ Disk space in chain mode:
 ## Usage
 
 ```
-vbox-live-sync.sh [-n|--dry-run] [-0|--level0] [-h|--help] [vm_name]
+vbox-live-sync.sh [-n|--dry-run] [-0|--level0] [--pre-script FILE]
+                  [--post-script FILE] [--aux-strict] [-h|--help] [vm_name]
 ```
 
 | Option | Description |
 |---|---|
 | `-n`, `--dry-run` | Run the prechecks, show the level 0 or incremental decision, and do an `rsync -n`. Changes nothing on the VM or the target |
 | `-0`, `--level0` | Force a level 0 (chain mode) |
+| `--pre-script FILE` | Run this [auxiliary script](#auxiliary-scripts) before the backup |
+| `--post-script FILE` | Run this auxiliary script after the backup |
+| `--aux-strict` | Fail the run if an auxiliary script fails |
 | `-h`, `--help` | Show the help text |
 
 Start with a dry run, then do the real one:
@@ -83,6 +88,46 @@ log:
 
 ```
 0 2 * * *  DEST_HOST=backup01 LOGDIR=$HOME/vbox-logs /path/to/vbox-live-sync.sh oradb01
+```
+
+## Auxiliary scripts
+
+Use these to prepare the guest for a backup, for example to put Oracle databases
+in backup mode and take them out again afterwards:
+
+```bash
+./vbox-live-sync.sh --pre-script ./begin-backup.sh --post-script ./end-backup.sh oradb01
+```
+
+- The scripts run on the source host, as the user running the backup. They must
+  be executable, and get no arguments and no terminal input, so any logon must
+  work without a prompt.
+- **The pre-script** runs just before the first snapshot. In a level 0, that is
+  after the old chain has been merged.
+- **The post-script** runs once the transfer is over, before full mode merges its
+  snapshots. If the backup got as far as the pre-script, the post-script always
+  runs, even if the pre-script or the backup failed or you pressed Ctrl-C. It
+  must therefore cope with databases that are not in backup mode. It cannot run
+  if the backup script is killed outright (`kill -9`, host crash).
+- They run on every real run, even if the VM is off. A dry run only checks that
+  they exist and are executable.
+- A script still running after `AUX_TIMEOUT` seconds is stopped and counts as
+  failed.
+
+Any return code other than 0 is a failure. By default that logs a warning and the
+backup continues. With `--aux-strict`:
+
+- If the pre-script fails, no backup is made and the exit code is 4.
+- If the post-script fails, the finished backup is kept, but the exit code is 4.
+
+In the log, script output is tagged `[AUX  ]`, between start and end lines. It is
+written when the script ends, so the times on those lines are not when each line
+was printed:
+
+```
+2026-12-26 02:00:07 [INFO ] === AUXILIARY SCRIPT (pre-script) START: ./begin-backup.sh ===
+2026-12-26 02:00:12 [AUX  ]   Database altered.
+2026-12-26 02:00:12 [INFO ] === AUXILIARY SCRIPT (pre-script) END: return code 0 ===
 ```
 
 ## Configuration
@@ -102,6 +147,10 @@ Set these in the environment, or edit the defaults in the script.
 | `SNAP_LIVE` | `0` | `0`: VM pauses while its RAM is saved. `1`: VM keeps running, but the snapshot can be very slow |
 | `SNAP_TIMEOUT` | `1800` | Cancel taking a snapshot after this many seconds; `0` = never. Does not apply to merges |
 | `HEARTBEAT_SECS` | `60` | Progress log interval for snapshots and merges |
+| `PRE_SCRIPT` | *(empty)* | Same as `--pre-script` |
+| `POST_SCRIPT` | *(empty)* | Same as `--post-script` |
+| `AUX_STRICT` | `0` | `1` is the same as `--aux-strict` |
+| `AUX_TIMEOUT` | `600` | Stop an auxiliary script after this many seconds; `0` = never |
 | `TARGET_VBOX` | `1` | Check for the VM in VirtualBox on the target and unregister it. Set to `0` if the target has no VirtualBox, to avoid a warning on every run |
 | `SNAP_PREFIX` | `livesync` | Name prefix for this script's snapshots; letters, digits and `_` only |
 | `AUTO_CLEAN_STALE` | `0` | `1`: delete full-mode snapshots left by a killed run. `0`: refuse to start |
@@ -165,6 +214,7 @@ Changes made to the VM in a slot are lost when that slot is next synced.
 | `1` | Error, such as a failed snapshot or transfer |
 | `2` | Configuration or precheck error |
 | `3` | Cleanup or merge failed, or the VM is in the wrong state; manual action needed, see the log |
+| `4` | An auxiliary script failed (`--aux-strict` only) |
 | `130` | Interrupted by a signal |
 
 If a run fails, the script tries to remove the snapshots that run created. To see

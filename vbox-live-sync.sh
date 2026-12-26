@@ -41,7 +41,15 @@
 #   Before the next sync: power off and 'VBoxManage unregistervm <vm>' (no
 #   --delete), or let this script unregister it.
 #
-# Usage: vbox_live_sync.sh [-n|--dry-run] [-0|--level0] [vm_name]
+# Auxiliary scripts (e.g. put databases in and out of backup mode)
+#   --pre-script runs just before the first snapshot (or the rsync if the VM is
+#   off). --post-script runs once the transfer is over, before snapshots are
+#   merged back. If the pre-script point was reached, the post-script ALWAYS
+#   runs, also after a failure or Ctrl-C. Output is logged with an [AUX] tag.
+#   A failing script is only a warning, unless --aux-strict is given.
+#
+# Usage: vbox_live_sync.sh [-n|--dry-run] [-0|--level0] [--pre-script FILE]
+#                          [--post-script FILE] [--aux-strict] [vm_name]
 #        Globals below can be overridden from the environment, e.g.
 #        MAX_CHAIN=10 DEST_HOST=backup01 vbox_live_sync.sh winvm
 #
@@ -50,10 +58,16 @@
 #                   nothing: no snapshots, merges, markers, unregister or mkdir.
 #                   rsync reports WHICH files would change, not delta bytes.
 #   -0, --level0    Force a level 0 this run (chain mode).
+#   --pre-script FILE, --post-script FILE
+#                   Executables to run on this host before / after the backup.
+#                   They get no arguments and no terminal input.
+#   --aux-strict    A failing auxiliary script fails the run: after a failed
+#                   pre-script no backup is made; after a failed post-script the
+#                   finished backup is kept, but the exit code is 4.
 #
 # Exit codes: 0 ok, 1 error, 2 config/precheck error, 3 cleanup failed
 #             (snapshots left behind or VM state wrong - manual action needed),
-#             130 interrupted
+#             4 auxiliary script failed (--aux-strict only), 130 interrupted
 
 set -uo pipefail   # deliberately NOT -e: every step is checked explicitly
 
@@ -67,6 +81,11 @@ while (( $# )); do
     case $1 in
         -n|--dry-run) DRY_RUN=1 ;;
         -0|--level0)  FORCE_LEVEL0=1 ;;
+        --pre-script|--post-script)
+                      [[ -n ${2:-} ]] || { echo "$1 needs a file name" >&2; exit 2; }
+                      if [[ $1 == --pre-script ]]; then PRE_SCRIPT=$2; else POST_SCRIPT=$2; fi
+                      shift ;;
+        --aux-strict) AUX_STRICT=1 ;;
         -h|--help)    sed -n '2,/^$/s/^# \{0,1\}//p' "$0"; exit 0 ;;
         -*)           echo "Unknown option: $1" >&2; exit 2 ;;
         *)            [[ -z $ARG_VM ]] || { echo "Only one VM name allowed" >&2; exit 2; }
@@ -113,6 +132,12 @@ AUTO_CLEAN_STALE="${AUTO_CLEAN_STALE:-0}"    # 1 = delete leftover full-mode
 RSYNC_DELETE="${RSYNC_DELETE:-1}"            # mirror deletions (merges rename and
                                              # remove diff files)
 RSYNC_BWLIMIT="${RSYNC_BWLIMIT:-}"           # e.g. 50M; empty = unlimited
+PRE_SCRIPT="${PRE_SCRIPT:-}"                  # auxiliary scripts; empty = none
+POST_SCRIPT="${POST_SCRIPT:-}"
+AUX_STRICT="${AUX_STRICT:-0}"                # 1 = a failing auxiliary script
+                                             # fails the run
+AUX_TIMEOUT="${AUX_TIMEOUT:-600}"            # stop an auxiliary script after this
+                                             # many seconds (0 = never)
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=15)
 MARKER=".livesync_complete"
 
@@ -130,6 +155,8 @@ START_STATE=""
 CHILD_PID=""
 CHILD_DESC=""
 CHILD_OUT=""
+OUT_TAG="OUT"           # log tag for command output; AUX for auxiliary scripts
+PRE_REACHED=0           # 1 once the pre-script point is reached: post must run
 MERGING=0               # 1 while the in-flight operation is a snapshot merge
 LAST_LITERAL=0
 FINAL_SNAP=""
@@ -163,7 +190,7 @@ ts_pipe() {
     trap '' INT TERM    # the logger must outlive a Ctrl-C so final output is kept
     local line
     while IFS= read -r line || [[ -n $line ]]; do
-        printf '%(%Y-%m-%d %H:%M:%S)T [OUT  ]   %s\n' -1 "$line"
+        printf '%(%Y-%m-%d %H:%M:%S)T [%-5s]   %s\n' -1 "$OUT_TAG" "$line"
     done >>"$LOGFILE"
 }
 
@@ -220,7 +247,11 @@ run_long() {
 # Write a run_long command's captured output to the log (once)
 dump_child_out() {
     [[ -n $CHILD_OUT ]] || return 0
-    tr '\r' '\n' <"$CHILD_OUT" | sed 's/\.\.\./ /g' | ts_pipe
+    if [[ $OUT_TAG == AUX ]]; then
+        ( ts_pipe <"$CHILD_OUT" )    # subshell: ts_pipe ignores INT and TERM
+    else
+        tr '\r' '\n' <"$CHILD_OUT" | sed 's/\.\.\./ /g' | ts_pipe
+    fi
     CHILD_OUT=""
 }
 
@@ -263,6 +294,33 @@ die() {
     if [[ $1 =~ ^[0-9]+$ ]]; then rc=$1; shift; fi
     log ERROR "$*"
     exit "$rc"
+}
+
+#------------------------------------------------------------------------------
+# Auxiliary scripts
+#------------------------------------------------------------------------------
+# Run one auxiliary script and log its output and return code.
+#   Usage: run_aux <pre-script|post-script> <file>   Returns the script's status
+run_aux() {
+    local what=$1 file=$2 rc
+    log INFO "=== AUXILIARY SCRIPT ($what) START: $file ==="
+    OUT_TAG=AUX
+    # timeout signals the script's whole process group, also when cancelled
+    run_long "auxiliary $what" 0 timeout -k 30 "$AUX_TIMEOUT" "$file" </dev/null
+    rc=$?
+    OUT_TAG=OUT
+    log INFO "=== AUXILIARY SCRIPT ($what) END: return code $rc ==="
+    (( rc == 124 && AUX_TIMEOUT > 0 )) && log WARN "Return code 124 usually means AUX_TIMEOUT=${AUX_TIMEOUT}s was exceeded"
+    return "$rc"
+}
+
+# Call right before the first snapshot (or the rsync of a VM that is off)
+pre_backup() {
+    PRE_REACHED=1
+    [[ -n $PRE_SCRIPT ]] || return 0
+    run_aux pre-script "$PRE_SCRIPT" && return 0
+    (( AUX_STRICT )) && die 4 "Auxiliary pre-script failed and --aux-strict is set; no backup made"
+    log WARN "Auxiliary pre-script failed; continuing with the backup"
 }
 
 #------------------------------------------------------------------------------
@@ -447,8 +505,13 @@ snapshot_passes() {
 #------------------------------------------------------------------------------
 # Cleanup - runs on every exit path
 #------------------------------------------------------------------------------
+vm_state() {
+    VBoxManage showvminfo "$VM" --machinereadable 2>/dev/null \
+        | sed -n 's/^VMState="\(.*\)"$/\1/p'
+}
+
 cleanup() {
-    local rc=$?
+    local rc=$? post_failed=0
     trap - EXIT
     trap '' INT TERM          # never interrupt a snapshot merge half-way
 
@@ -456,6 +519,20 @@ cleanup() {
     if ! stop_child; then
         (( rc == 0 )) && rc=3
         SUCCESS=0
+    fi
+    OUT_TAG=OUT               # in case an auxiliary script was interrupted
+
+    # Post-script: before the merges below, which can take hours
+    if (( PRE_REACHED )) && [[ -n $POST_SCRIPT ]]; then
+        # The script may need to log on to the VM, so it must not be paused
+        if [[ $START_STATE == running && $(vm_state) == paused ]]; then
+            log WARN "VM was running at start but is now paused; resuming"
+            run VBoxManage controlvm "$VM" resume
+        fi
+        trap ':' INT TERM     # still ignored here, but not by the script itself
+        run_aux post-script "$POST_SCRIPT" || post_failed=1
+        trap '' INT TERM
+        (( post_failed && ! AUX_STRICT )) && log WARN "Auxiliary post-script failed; the backup is not affected"
     fi
 
     # Back out this run's snapshots: always in full mode (that IS the merge),
@@ -478,8 +555,7 @@ cleanup() {
     # A cancelled non-live snapshot can leave the VM paused; put it back
     if [[ $START_STATE == running ]] && (( ! DRY_RUN )); then
         local now
-        now=$(VBoxManage showvminfo "$VM" --machinereadable 2>/dev/null \
-              | sed -n 's/^VMState="\(.*\)"$/\1/p')
+        now=$(vm_state)
         if [[ $now == paused ]]; then
             log WARN "VM was running at start but is now paused; resuming"
             run VBoxManage controlvm "$VM" resume || { log ERROR "Resume failed - VM is PAUSED"; rc=3; SUCCESS=0; }
@@ -487,6 +563,13 @@ cleanup() {
             log ERROR "VM was running at start but is now '$now' - check it"
             rc=3; SUCCESS=0
         fi
+    fi
+
+    # Only now: SUCCESS=0 any earlier would have removed a good chain's snapshots
+    if (( post_failed && AUX_STRICT )); then
+        log ERROR "Auxiliary post-script failed and --aux-strict is set"
+        (( rc == 0 )) && rc=4
+        SUCCESS=0
     fi
 
     rm -f "${TMPFILES[@]}" 2>/dev/null
@@ -504,7 +587,7 @@ cleanup() {
             incomplete) log ERROR "Target copy at $DEST_PATH is INCOMPLETE (no '$MARKER')."
                         [[ $RUN_KIND == level0 ]] && log ERROR "The other slot, if it has a marker, is still there." ;;
             updating)   log ERROR "Slot $DEST_SLOT marked state=updating; its last_snapshot is still restorable." ;;
-            complete)   log ERROR "Target copy at $DEST_PATH is complete; the problem is on the source." ;;
+            complete)   log ERROR "Target copy at $DEST_PATH is complete; see the errors above for what failed." ;;
         esac
     fi
     log INFO "Log: $LOGFILE"
@@ -537,7 +620,7 @@ log INFO "=== vbox_live_sync start: VM=$VM run=$RUN_ID mode=$MODE live=$SNAP_LIV
 (( DRY_RUN )) && log INFO "*** DRY RUN: no snapshots, merges or changes to source or target ***"
 
 # --- Prechecks ----------------------------------------------------------------
-for cmd in VBoxManage rsync ssh flock awk sed find; do
+for cmd in VBoxManage rsync ssh flock awk sed find timeout; do
     command -v "$cmd" >/dev/null || die 2 "Required command not found: $cmd"
 done
 [[ $MODE == chain || $MODE == full ]]  || die 2 "MODE must be 'chain' or 'full' (got '$MODE')"
@@ -546,6 +629,20 @@ done
 [[ $MIN_DELTA_BYTES =~ ^[0-9]+$ ]]     || die 2 "MIN_DELTA_BYTES must be a number"
 [[ $MAX_DIFF_PCT =~ ^[0-9]+$ ]]        || die 2 "MAX_DIFF_PCT must be a number"
 [[ $MAX_CHAIN =~ ^[1-9][0-9]*$ ]]      || die 2 "MAX_CHAIN must be >= 1"
+[[ $AUX_TIMEOUT =~ ^[0-9]+$ ]]         || die 2 "AUX_TIMEOUT must be a number"
+[[ $AUX_STRICT == [01] ]]              || die 2 "AUX_STRICT must be 0 or 1"
+# A bare file name means the current directory, not a PATH lookup
+[[ -z $PRE_SCRIPT  || $PRE_SCRIPT  == */* ]] || PRE_SCRIPT="./$PRE_SCRIPT"
+[[ -z $POST_SCRIPT || $POST_SCRIPT == */* ]] || POST_SCRIPT="./$POST_SCRIPT"
+for f in "$PRE_SCRIPT" "$POST_SCRIPT"; do
+    [[ -z $f ]] && continue
+    if [[ ! -f $f || ! -x $f ]]; then
+        (( AUX_STRICT )) && die 2 "Auxiliary script not found or not executable: $f"
+        log WARN "Auxiliary script not found or not executable: $f"
+    elif (( DRY_RUN )); then
+        log INFO "DRY RUN: auxiliary script would be run: $f"
+    fi
+done
 if [[ $MODE == chain ]] && (( MAX_CHAIN <= NUM_SNAPSHOTS )); then
     die 2 "MAX_CHAIN ($MAX_CHAIN) must be greater than NUM_SNAPSHOTS ($NUM_SNAPSHOTS), or every run is a level 0"
 fi
@@ -612,6 +709,7 @@ if [[ $MODE == full ]]; then
         fi
         SUCCESS=1; exit 0
     fi
+    pre_backup
     TARGET_STATE=incomplete
     remote "mkdir -p '$DEST_PATH' && rm -f '$DEST_PATH/$MARKER'" \
         || die "Cannot prepare target $DEST_HOST:$DEST_PATH"
@@ -735,6 +833,7 @@ if [[ $RUN_KIND == level0 ]]; then
             || die 3 "Merge of the old chain failed; fix the snapshots on the source before the next run"
     fi
 
+    pre_backup      # after the merge, to keep the time until post-script short
     snapshot_passes "${SNAP_PREFIX}-c${RUN_ID}" 1
     write_marker "$DEST_PATH" complete "$RUN_ID" "$FINAL_SNAP" "$PASSES_DONE" \
         || die "Transfer done but could not write completion marker"
@@ -742,6 +841,7 @@ if [[ $RUN_KIND == level0 ]]; then
 
 # --- Incremental --------------------------------------------------------------
 else
+    pre_backup
     TARGET_STATE=updating
     write_marker "$DEST_PATH" updating "$CUR_CYCLE" "${MK[$DEST_SLOT.last_snapshot]}" "${MK[$DEST_SLOT.chain_len]}" \
         || die "Could not update marker in slot $DEST_SLOT"
