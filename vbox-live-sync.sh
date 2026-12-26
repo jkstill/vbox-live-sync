@@ -315,7 +315,8 @@ run_aux() {
     return "$rc"
 }
 
-# Call right before the first snapshot (or the rsync of a VM that is off)
+# Call right before the first snapshot. Does nothing unless the VM was running at
+# the start.
 pre_backup() {
     # Nothing to log on to. PRE_REACHED stays 0, so the post-script is skipped too
     if [[ $START_STATE != running ]]; then
@@ -666,7 +667,6 @@ DEST_BASE=${DEST_BASE%/}
 [[ -n $DEST_BASE ]] || die 2 "DEST_BASE must not be empty or /"
 SLOT_BASE="$DEST_BASE/$(basename "$SRC_DIR")"
 log INFO "VM state: $VMSTATE, uuid: $VM_UUID, source dir: $SRC_DIR"
-[[ $VMSTATE == running ]] || log WARN "VM is NOT running (state: $VMSTATE); the backup will hold it as it was left"
 
 # Every attached disk image must live under the VM dir or it won't be copied
 while IFS= read -r disk; do
@@ -679,6 +679,7 @@ case $VMSTATE in
     running|paused|poweroff|aborted|saved) ;;
     *) die 2 "VM in state '$VMSTATE'; refusing to proceed" ;;
 esac
+[[ $VMSTATE == running ]] || log WARN "VM is NOT running (state: $VMSTATE); the backup will hold it as it was left"
 
 # Leftover full-mode snapshots from a killed run (kill -9, host crash, ...)
 STALE=$(snaps_matching "$RE_FULL")
