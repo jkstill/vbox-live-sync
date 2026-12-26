@@ -227,9 +227,24 @@ In full mode the directory is `/vbox/backup/oradb01`. If it has
 The restored VM has the same network identity as the original, so avoid running
 both on the same network.
 
-Before the next sync, power the VM off on the target. The script refuses to run
-while it is running there; otherwise it unregisters the VM and keeps the files.
-Changes made to the VM in a slot are lost when that slot is next synced.
+### Backing up again after opening a copy
+
+An opened copy can still take incrementals. Every run compares the whole VM
+directory on both sides, so `rsync` repairs whatever changed on the target.
+
+- **Power the VM off on the target first.** The script refuses to run while it is
+  running there; otherwise it unregisters the VM and keeps the files. It can only
+  check this if `TARGET_VBOX=1` and the SSH user is the one who registered the VM.
+  If not, it could overwrite the disks of a running VM.
+- **Changes made in the opened VM are lost** when that slot is next synced. To
+  keep them, clone the VM to a directory outside `DEST_BASE`.
+- Keep `RSYNC_DELETE=1`, so that files created on the target are removed.
+- Deleting snapshots on the target changes the base disk. The next incremental
+  must then read all of it, and can take much longer.
+
+If you opened the most recent backup and want to leave its files alone for now,
+use `--level0` for the next run. It overwrites the older slot, as long as the
+newer one is `state=complete`. The VM must still be powered off on the target.
 
 ## Limitations
 
