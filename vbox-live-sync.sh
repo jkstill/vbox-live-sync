@@ -42,10 +42,11 @@
 #   --delete), or let this script unregister it.
 #
 # Auxiliary scripts (e.g. put databases in and out of backup mode)
-#   --pre-script runs just before the first snapshot (or the rsync if the VM is
-#   off). --post-script runs once the transfer is over, before snapshots are
-#   merged back. If the pre-script point was reached, the post-script ALWAYS
-#   runs, also after a failure or Ctrl-C. Output is logged with an [AUX] tag.
+#   Only run if the VM is running at the start; otherwise both are skipped.
+#   --pre-script runs just before the first snapshot. --post-script runs once
+#   the transfer is over, before snapshots are merged back. If the pre-script
+#   point was reached, the post-script ALWAYS runs, also after a failure or
+#   Ctrl-C. Output is logged with an [AUX] tag.
 #   A failing script is only a warning, unless --aux-strict is given.
 #
 # Usage: vbox-live-sync.sh [-n|--dry-run] [-0|--level0] [--pre-script FILE]
@@ -316,6 +317,11 @@ run_aux() {
 
 # Call right before the first snapshot (or the rsync of a VM that is off)
 pre_backup() {
+    # Nothing to log on to. PRE_REACHED stays 0, so the post-script is skipped too
+    if [[ $START_STATE != running ]]; then
+        [[ -n $PRE_SCRIPT$POST_SCRIPT ]] && log WARN "VM is not running: auxiliary scripts skipped"
+        return 0
+    fi
     PRE_REACHED=1
     [[ -n $PRE_SCRIPT ]] || return 0
     run_aux pre-script "$PRE_SCRIPT" && return 0
@@ -640,7 +646,7 @@ for f in "$PRE_SCRIPT" "$POST_SCRIPT"; do
         (( AUX_STRICT )) && die 2 "Auxiliary script not found or not executable: $f"
         log WARN "Auxiliary script not found or not executable: $f"
     elif (( DRY_RUN )); then
-        log INFO "DRY RUN: auxiliary script would be run: $f"
+        log INFO "DRY RUN: auxiliary script would be run if the VM is running: $f"
     fi
 done
 if [[ $MODE == chain ]] && (( MAX_CHAIN <= NUM_SNAPSHOTS )); then
@@ -660,6 +666,7 @@ DEST_BASE=${DEST_BASE%/}
 [[ -n $DEST_BASE ]] || die 2 "DEST_BASE must not be empty or /"
 SLOT_BASE="$DEST_BASE/$(basename "$SRC_DIR")"
 log INFO "VM state: $VMSTATE, uuid: $VM_UUID, source dir: $SRC_DIR"
+[[ $VMSTATE == running ]] || log WARN "VM is NOT running (state: $VMSTATE); the backup will hold it as it was left"
 
 # Every attached disk image must live under the VM dir or it won't be copied
 while IFS= read -r disk; do

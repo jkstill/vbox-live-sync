@@ -109,8 +109,10 @@ in backup mode and take them out again afterwards:
   runs, even if the pre-script or the backup failed or you pressed Ctrl-C. It
   must therefore cope with databases that are not in backup mode. It cannot run
   if the backup script is killed outright (`kill -9`, host crash).
-- They run on every real run, even if the VM is off. A dry run only checks that
-  they exist and are executable.
+- If the VM is not running at the start, both scripts are skipped with a warning,
+  since they could not log on to it. This does not count as a failure, even with
+  `--aux-strict`.
+- A dry run only checks that they exist and are executable.
 - A script still running after `AUX_TIMEOUT` seconds is stopped and counts as
   failed.
 
@@ -217,15 +219,33 @@ in the chain:
 VBoxManage registervm /vbox/backup/oradb01.A/oradb01.vbox
 VBoxManage snapshot oradb01 restore <last_snapshot>
 VBoxManage discardstate oradb01    # optional: cold boot instead of resuming RAM
+VBoxManage modifyvm oradb01 --cableconnected1 off    # see the warning below
 VBoxManage startvm oradb01
 ```
+
+> **Warning: disconnect the network cables before starting a copy as a test.**
+> The copy has the same IP and MAC addresses as the original, and a resumed copy
+> carries on with whatever the original was doing on the network.
+>
+> It is also needed for the copy to run at all if the network interface has a
+> different name on the backup host. The VM then fails almost immediately, unless
+> you disconnect the cable or choose an interface that exists there.
+
+- Do this after restoring the snapshot, because a restore also brings back the
+  original network settings. The next sync replaces them too, so repeat it each
+  time.
+- Repeat it for every network adapter: `--cableconnected2`, and so on. In the
+  VirtualBox GUI, it is the "Cable Connected" box in each adapter's settings.
+- To run the copy in place of the original, choose an interface on the backup host
+  instead. `VBoxManage list bridgedifs` shows their names:
+
+  ```bash
+  VBoxManage modifyvm oradb01 --bridgeadapter1 <interface>
+  ```
 
 In full mode the directory is `/vbox/backup/oradb01`. If it has
 `last_snapshot=none`, the VM was not running when copied; skip the
 `snapshot restore` step.
-
-The restored VM has the same network identity as the original, so avoid running
-both on the same network.
 
 ### Backing up again after opening a copy
 
@@ -254,6 +274,12 @@ newer one is `state=complete`. The VM must still be powered off on the target.
   progress to finish before it exits, which can take a long time.
 - Crash-consistent means the guest recovers as it would after a power loss.
   This does not replace application-level backups, such as RMAN for Oracle.
+
+## If the VM is not running
+
+The script backs up the VM as it was left, whether it is off, saved or paused, and
+logs a warning. It does not start the VM. A copy of a saved VM resumes from the
+moment it was saved, which can be long before the backup was made.
 
 ## Exit codes
 
