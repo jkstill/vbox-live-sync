@@ -300,6 +300,20 @@ About 110000 `txkB/s` is a full 1 Gb/s link. There are two ways to fix it:
   addresses in their own subnet, and set `DEST_HOST` to the target's new address.
   Connect once with `ssh` by hand to accept the host key.
 
+  Make sure nothing else uses that subnet, including VMs bridged to the same
+  network and VMs that are powered off. A duplicate IP address can let the backup
+  start and then break it partway through with `Broken pipe` and `rsync` code 10.
+  Before assigning each address, check it from the source host. Expect
+  `Received 0 response(s)`:
+
+  ```bash
+  arping -D -I <interface> -c 3 <new_ip>
+  ```
+
+  If a backup fails this way, run `ip neigh show <source_ip>` on the target. The
+  MAC address should be the source host's; one starting with `08:00:27` is
+  usually a VirtualBox VM.
+
 The VM being backed up also pauses while its RAM is saved, unless `SNAP_LIVE=1`.
 That is expected.
 
